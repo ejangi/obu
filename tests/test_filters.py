@@ -13,6 +13,34 @@ from tests.test_cli import ROOT
 
 
 class GenericFilterTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT / "config.toml").exists() and shutil.which("rclone"), "requires local config and rclone")
+    def test_local_runtime_filters(self):
+        result = subprocess.run(
+            [str(ROOT / "obu"), "backup", "primary", "--print-command"],
+            capture_output=True, text=True, check=True,
+        )
+        command = json.loads(result.stdout)["command"]
+        flags = []
+        for i, value in enumerate(command):
+            if value == "--filter":
+                flags.extend([value, command[i + 1]])
+        excluded = ["ejangi/.config/Element/TransportSecurity",
+                    "ejangi/.config/BraveSoftware/Brave-Browser/Default/Sessions_Encrypted/Session_123",
+                    "ejangi/.config/BraveSoftware/Brave-Browser/Profile 1/Sessions/Session_456"]
+        retained = ["ejangi/.config/Element/settings.json",
+                    "ejangi/.config/BraveSoftware/Brave-Browser/Default/Bookmarks"]
+        with tempfile.TemporaryDirectory() as directory:
+            for name in excluded + retained:
+                path = Path(directory) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            result = subprocess.run(
+                ["rclone", "lsf", directory, "--config", os.devnull,
+                 "--recursive", "--files-only", *flags],
+                capture_output=True, text=True, check=True,
+            )
+        self.assertEqual(set(result.stdout.splitlines()), set(retained))
+
     @unittest.skipUnless(shutil.which("rclone"), "local filter verification requires rclone")
     def test_cache_patterns_match_at_any_depth_and_keep_persistent_data(self):
         plan_result = subprocess.run(
