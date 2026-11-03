@@ -62,7 +62,7 @@ For a foreground run, add `--progress` to see rclone's live byte count, percenta
 ./obu all --progress
 ```
 
-The same flag works with `restore`. It also displays the subsequent `cryptcheck` progress. Run it from a terminal; closing that terminal stops the foreground backup.
+The same flag works with `restore`. It also displays the subsequent `cryptcheck` progress, labels the verification phase, and prints a completion message after success. Run it from a terminal; closing that terminal stops the foreground backup.
 
 Each completed copy or verification run has a private JSON record there. Rclone output is capped at 16 KiB per record. To inspect the last lines of the most recent completed run, use:
 

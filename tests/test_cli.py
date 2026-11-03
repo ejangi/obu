@@ -840,6 +840,23 @@ rules = [
         )
         self.assertIn("opaque, unpleasant verification error details", record["stderr"])
 
+    def test_sync_progress_reports_verification_and_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            temporary = Path(directory)
+            source = temporary / "source"
+            source.mkdir()
+            config = write_config(temporary)
+            config.write_text(config.read_text().replace('/data/primary', str(source)))
+            environment = stub_rclone_environment(temporary, 'echo "finished $1"\n')
+            with patch.dict(os.environ, environment):
+                result = self.run_cli(config, "sync", "primary", "--progress")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("primary: Sync started", result.stderr)
+        self.assertIn("primary: Verification started", result.stderr)
+        self.assertIn("primary: Sync complete (verified)", result.stderr)
+        self.assertIn("finished sync", result.stderr)
+        self.assertIn("finished cryptcheck", result.stderr)
+
     def test_ctrl_c_records_a_cancelled_run_and_reaps_rclone(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             temporary = Path(directory)

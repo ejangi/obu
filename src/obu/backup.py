@@ -234,6 +234,8 @@ def transfer_source(
     """Run one source's transfer; its failure must not stop the other sources."""
     try:
         validate_source(source)
+        if progress:
+            print(f"{source.name}: {operation} started", file=sys.stderr, flush=True)
         copy_log = run_log_path(settings.state_dir, identifier, source)
         try:
             result = execute(
@@ -253,6 +255,8 @@ def transfer_source(
             send(f"{operation} completed with errors", f"{source.name}: See obu logs for details.", urgent=True)
             return result.returncode
         if settings.verify and not dry_run:
+            if progress:
+                print(f"\n{source.name}: Verification started", file=sys.stderr, flush=True)
             verification_id = identifier + "-check"
             verification_log = run_log_path(settings.state_dir, verification_id, source)
             try:
@@ -282,6 +286,9 @@ def transfer_source(
             if verification.returncode:
                 send(f"{operation} completed with errors", f"{source.name}: See obu logs for details.", urgent=True)
                 return verification.returncode
+        if progress:
+            outcome = " (verified)" if settings.verify and not dry_run else ""
+            print(f"\n{source.name}: {operation} complete{outcome}", file=sys.stderr, flush=True)
         return 0
     except BackupError as error:
         send(f"{operation} could not start", f"{source.name}: {error}", urgent=True)
@@ -480,12 +487,14 @@ def drain_pty(master_fd: int, error_output: BinaryIO, live_log: BinaryIO | None)
 
 
 def drain_available_pty(master_fd: int, error_output: BinaryIO, live_log: BinaryIO | None) -> None:
-    """Record buffered PTY output without waiting for lingering descendants."""
+    """Relay and record buffered output without waiting for descendants."""
     while select.select([master_fd], [], [], 0)[0]:
         chunk = read_pty(master_fd)
         if chunk is None:
             return
         record_chunk(error_output, live_log, chunk)
+        sys.stderr.buffer.write(chunk)
+        sys.stderr.buffer.flush()
 
 
 def read_pty(master_fd: int) -> bytes | None:
