@@ -144,3 +144,74 @@ The target must exist and be empty, protecting it from accidental overwrite. A s
 ## Development
 
 Run `make check`. The standard-library test suite covers the public CLI plan: encryption guardrails, copy and sync semantics, and filters. No test or script reads rclone configuration or credentials.
+
+## Run diagnostics
+
+Each backup/sync copy and verification phase writes a private
+`runs/<run-id>-<source>.diagnostics` beside its rclone log, starting before
+rclone launches. It records boot ID, mount UUID, block-device model/serial/firmware,
+before/after snapshots, and relevant kernel events during that phase. Device
+numbers can change between boots; use UUID and device identity when comparing.
+Kernel events include all matching drives to retain controller and filesystem
+context. Collection is best effort: command failures are recorded and leave the
+backup running. Each diagnostic command has a 10-second timeout; kernel evidence
+is limited to the latest 2000 kernel entries and 256 KiB of output.
+
+Configure `[monitoring]` in `config.toml`:
+
+```toml
+[monitoring]
+kernel = true
+stall_seconds = 900
+drive_failure_seconds = 60
+probe_timeout_seconds = 10
+drive_health = false
+```
+
+After `stall_seconds` without observed byte/transfer/check counter changes, OBU
+checks source directory access and NVMe controller state in a separate helper.
+It also checks that the original source mount is still present. Accessible drives
+continue silently even during long scans/checks. Probes run at most once every
+15 seconds; a probe taking longer than `probe_timeout_seconds` counts as failed.
+Repeated failures for `drive_failure_seconds` stop the current rclone process
+group and fail that source with exit code 74. OBU records probe results and kernel
+evidence in the diagnostic sidecar and the reason in the normal run log/JSON;
+normal backup-failure notification applies. Other sources can continue. Recovery
+clears the failure timer. `stall_seconds = 0` disables these access checks.
+
+These are access/controller checks, not a full media test: cached directory reads
+can succeed despite other disk problems. Missing diagnostic permissions/tools do
+not themselves establish drive failure. No standalone stall warning is sent. Linux
+may leave a process in uninterruptible disk I/O after termination is requested;
+OBU bounds its termination wait rather than waiting indefinitely. A stuck probe
+is retained rather than repeatedly spawning blocked helpers.
+
+For scheduled kernel collection, an administrator can grant the user journal
+access with `sudo usermod -aG systemd-journal "$USER"`, then fully log out and back
+in (including restarting the systemd user manager). This grants access to the
+system journal, not just OBU messages. Verify as the ordinary user with
+`journalctl --quiet --no-pager -n 1 _TRANSPORT=kernel`. OBU never invokes sudo for
+journal access; empty events alone do not prove that permissions are sufficient.
+
+Optional health snapshots require `smartmontools` and noninteractive permission
+for `sudo -n smartctl -a -j <source-device>`. An administrator should grant only
+these exact read-only invocations for the relevant devices through `visudo`, not
+unrestricted smartctl access. OBU records unavailable/unsupported probes, including
+sources on device-mapper volumes where smartctl cannot resolve the physical drive.
+Health collection defaults off. No health test, device reset, or repair is run.
+These settings take effect on the next run without reinstalling the timer.
+
+Source preparation (availability validation and VM-image scanning/probing) runs in
+an isolated helper under the same drive-access monitor. Its `-prepare` log,
+diagnostic sidecar and active marker are created before source traversal. A stuck
+preparation can therefore fail that source with code 74 and let other sources
+continue; preparation errors also get a normal failed copy/sync result. Killing a
+helper blocked in kernel I/O is best effort, and OBU never waits indefinitely to
+reap it. No rclone transfer starts until preparation succeeds.
+
+OBU also samples the supervised preparation/rclone worker's procfs state. If it
+remains in uninterruptible kernel I/O (`D` state) for `drive_failure_seconds`, OBU
+fails the source even when cached root-directory probes pass. Diagnostics include
+PID, wait channel, timestamp and blocked duration. Leaving `D` state resets the
+timer. This signals persistent blocked work, not proof of a hardware defect;
+`stall_seconds = 0` disables this detector along with source-access checks.

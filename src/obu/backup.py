@@ -8,6 +8,7 @@ import argparse
 import errno
 import fcntl
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import pty
@@ -24,6 +25,7 @@ from typing import BinaryIO, Callable, Iterator
 from .activity import clear_active_run, record_active_run, recover_stale_active_run
 from .config import Settings, Source
 from .notify import send
+from .monitoring import DriveUnavailable, Monitor
 from .sources import scoped, selected
 from .vm import resolve_filters
 
@@ -151,6 +153,71 @@ def run_backup(settings: Settings, sources: list[Source], *, dry_run: bool, prog
     )
 
 
+def preparation_worker(source: Source, connection) -> None:
+    """Spawned helper: all source traversal/validation stays outside the supervisor."""
+    os.setsid()
+    try:
+        prepared = resolve_filters(source)
+        if not prepared.skip_transfer:
+            validate_source(prepared)
+        connection.send((prepared, None))
+    except Exception as error:
+        connection.send((None, str(error)))
+    finally:
+        connection.close()
+
+
+def prepare_source(settings: Settings, identifier: str, source: Source, *, worker=preparation_worker) -> Source:
+    context = multiprocessing.get_context("spawn")
+    reader, writer = context.Pipe(duplex=False)
+    log_path = run_log_path(settings.state_dir, identifier + "-prepare", source)
+    monitor = Monitor(log_path.with_suffix(".diagnostics"), source.path, settings.monitoring)
+    monitor.record["phase"] = "prepare"
+    process = context.Process(target=worker, args=(source, writer), daemon=True)
+    try:
+        monitor.start()
+        process.start()
+        monitor.worker_pid = process.pid
+        writer.close()
+        record_active_run(settings.state_dir, identifier + "-prepare", source, "prepare", process.pid, log_path)
+        while not reader.poll(PTY_POLL_SECONDS):
+            monitor.tick()
+            if not process.is_alive():
+                raise BackupError("source preparation helper exited without a result")
+        try:
+            prepared, error = reader.recv()
+        except EOFError as error:
+            raise BackupError("source preparation helper exited without a result") from error
+        if error:
+            raise BackupError(error)
+        return prepared
+    except (BackupError, DriveUnavailable, KeyboardInterrupt) as error:
+        message = f"source preparation failed: {error}"
+        monitor.record["preparation_error"] = message
+        with log_path.open("a") as handle:
+            handle.write(message + "\n")
+        raise
+    finally:
+        if process.pid is not None:
+            if process.is_alive():
+                # The worker has a separate session. Kill its probes as well;
+                # joining without a timeout can hang on uninterruptible disk I/O.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    process.kill()
+            process.join(timeout=1)
+            monitor.record["helper"] = {"pid": process.pid, "exitcode": process.exitcode}
+            if process.is_alive():
+                # multiprocessing's shutdown hook otherwise joins daemon children
+                # indefinitely, including children stuck in kernel I/O.
+                multiprocessing.process._children.discard(process)
+        reader.close()
+        writer.close()
+        clear_active_run(settings.state_dir)
+        monitor.finish()
+
+
 def run_transfer(
     settings: Settings,
     sources: list[Source],
@@ -167,7 +234,11 @@ def run_transfer(
         for original in sources:
             source = resolve_filters(original)
             command = command_builder(settings, source, dry_run, progress)
-            plan = {"source": source.name, "command": command, "verification_command": check_command(settings, source, progress)}
+            plan = {"source": source.name, "command": command, "verification_command": check_command(settings, source, progress),
+                    "monitoring": {"kernel": settings.monitoring.kernel, "stall_seconds": settings.monitoring.stall_seconds,
+                                   "drive_health": settings.monitoring.drive_health,
+                                   "drive_failure_seconds": settings.monitoring.drive_failure_seconds,
+                                   "probe_timeout_seconds": settings.monitoring.probe_timeout_seconds}}
             if source.vm_image_extensions:
                 plan.update(skipped_vm_images=list(source.skipped_vm_images), skip_transfer=source.skip_transfer)
             print(json.dumps(plan))
@@ -177,7 +248,17 @@ def run_transfer(
             completed: list[str] = []
             first_error = 0
             for original in sources:
-                source = resolve_filters(original)
+                try:
+                    source = prepare_source(settings, identifier, original)
+                except (BackupError, DriveUnavailable) as error:
+                    command = command_builder(settings, original, dry_run, progress)
+                    code = 74 if isinstance(error, DriveUnavailable) else 2
+                    persist_run(settings.state_dir, identifier, original, command,
+                                subprocess.CompletedProcess(command, code, "", f"source preparation failed: {error}"), phase=phase)
+                    send(f"{operation} could not start", f"{original.name}: {error}", urgent=True)
+                    print(f"{original.name}: {error}", file=sys.stderr)
+                    first_error = first_error or code
+                    continue
                 command = command_builder(settings, source, dry_run, progress)
                 verification_command = check_command(settings, source, progress)
                 if source.skipped_vm_images:
@@ -233,7 +314,7 @@ def transfer_source(
 ) -> int:
     """Run one source's transfer; its failure must not stop the other sources."""
     try:
-        validate_source(source)
+        # Source access was validated by the supervised preparation helper.
         if progress:
             print(f"{source.name}: {operation} started", file=sys.stderr, flush=True)
         copy_log = run_log_path(settings.state_dir, identifier, source)
@@ -242,6 +323,7 @@ def transfer_source(
                 command,
                 progress=progress,
                 log_path=copy_log,
+                monitor=Monitor(copy_log.with_suffix(".diagnostics"), source.path, settings.monitoring),
                 on_started=lambda pid: record_active_run(settings.state_dir, identifier, source, phase, pid, copy_log),
             )
         except RunCancelled as cancellation:
@@ -264,6 +346,7 @@ def transfer_source(
                     verification_command,
                     progress=progress,
                     log_path=verification_log,
+                    monitor=Monitor(verification_log.with_suffix(".diagnostics"), source.path, settings.monitoring),
                     on_started=lambda pid: record_active_run(
                         settings.state_dir, verification_id, source, "cryptcheck", pid, verification_log
                     ),
@@ -361,33 +444,55 @@ def execute(
     progress: bool = False,
     log_path: Path | None = None,
     on_started: Callable[[int], None] | None = None,
+    monitor: Monitor | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
+        if monitor:
+            monitor.start()
         with tempfile.TemporaryFile() as error_output:
             if progress:
                 with log_path.open("ab") if log_path else null_binary_output() as live_log:
-                    return execute_with_progress(command, error_output, live_log, on_started)
+                    return execute_with_progress(command, error_output, live_log, on_started, monitor)
             if log_path:
                 with log_path.open("ab") as live_log:
-                    return execute_with_log(command, error_output, live_log, on_started)
-            return execute_with_log(command, error_output, None, on_started)
+                    return execute_with_log(command, error_output, live_log, on_started, monitor)
+            return execute_with_log(command, error_output, None, on_started, monitor)
     except FileNotFoundError as error:
         raise BackupError("rclone is not installed or is not available on PATH") from error
+    finally:
+        if monitor:
+            monitor.finish()
 
 
 def execute_with_log(
-    command: list[str], error_output: BinaryIO, live_log: BinaryIO | None, on_started: Callable[[int], None] | None
+    command: list[str], error_output: BinaryIO, live_log: BinaryIO | None, on_started: Callable[[int], None] | None,
+    monitor: Monitor | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Capture rclone output while appending it to a live private log."""
     process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
     try:
+        if monitor:
+            monitor.worker_pid = process.pid
         if on_started:
             on_started(process.pid)
         assert process.stderr is not None
-        while chunk := os.read(process.stderr.fileno(), 8192):
+        while True:
+            if monitor:
+                monitor.tick()
+            if not select.select([process.stderr], [], [], PTY_POLL_SECONDS)[0]:
+                continue
+            chunk = os.read(process.stderr.fileno(), 8192)
+            if not chunk:
+                break
             record_chunk(error_output, live_log, chunk)
+            if monitor:
+                monitor.observe(chunk)
         returncode = process.wait()
         return subprocess.CompletedProcess(command, returncode, stdout="", stderr=recorded_output(error_output))
+    except DriveUnavailable as error:
+        stop_process(process, signal.SIGTERM)
+        record_chunk(error_output, live_log, f"OBU: source drive failure: {error}\n".encode())
+        return subprocess.CompletedProcess(command, 74, stdout="", stderr=recorded_output(error_output))
     except KeyboardInterrupt:
         stop_process(process, signal.SIGINT)
         drain_pipe(process.stderr, error_output, live_log)
@@ -402,6 +507,7 @@ def execute_with_progress(
     error_output: BinaryIO,
     live_log: BinaryIO | None = None,
     on_started: Callable[[int], None] | None = None,
+    monitor: Monitor | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Give rclone a terminal and relay its progress while retaining output."""
     master_fd, slave_fd = pty.openpty()
@@ -409,6 +515,8 @@ def execute_with_progress(
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", size.lines, size.columns, 0, 0))
     try:
         process = subprocess.Popen(command, stdout=slave_fd, stderr=slave_fd, start_new_session=True)
+        if monitor:
+            monitor.worker_pid = process.pid
         if on_started:
             on_started(process.pid)
     except Exception:
@@ -418,6 +526,8 @@ def execute_with_progress(
         os.close(slave_fd)
     try:
         while process.poll() is None:
+            if monitor:
+                monitor.tick()
             readable, _, _ = select.select([master_fd], [], [], PTY_POLL_SECONDS)
             if not readable:
                 continue
@@ -425,10 +535,16 @@ def execute_with_progress(
             if chunk is None:
                 break
             record_chunk(error_output, live_log, chunk)
+            if monitor:
+                monitor.observe(chunk)
             sys.stderr.buffer.write(chunk)
             sys.stderr.buffer.flush()
         returncode = process.wait()
         drain_available_pty(master_fd, error_output, live_log)
+    except DriveUnavailable as error:
+        stop_process(process, signal.SIGTERM)
+        record_chunk(error_output, live_log, f"OBU: source drive failure: {error}\n".encode())
+        return subprocess.CompletedProcess(command, 74, stdout="", stderr=recorded_output(error_output))
     except KeyboardInterrupt:
         stop_process(process, signal.SIGINT)
         drain_pty(master_fd, error_output, live_log)
@@ -468,7 +584,11 @@ def stop_process(process: subprocess.Popen[bytes], signum: signal.Signals) -> No
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        process.wait()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            # Linux cannot immediately reap a process blocked in kernel disk I/O.
+            pass
 
 
 def drain_pipe(error_pipe: BinaryIO | None, error_output: BinaryIO, live_log: BinaryIO | None) -> None:

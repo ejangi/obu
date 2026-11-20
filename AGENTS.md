@@ -12,6 +12,7 @@ Maintain Linux backup and restore tooling for this computer. Data is stored in t
 - `[filters.*]` in `config.toml`: persistent, reviewed backup blacklist. `common` applies to every source; source groups hold source-specific exclusions.
 - `systemd/`: versioned user-service and timer templates. `./obu install` substitutes this checkout path, installs them into the user's systemd directory, reloads systemd, and enables the timer.
 - `tests/`: public-CLI regression tests and opt-in integration scripts. Keep all test code here; `make check` is the required local verification.
+- `~/.local/state/obu/investigations/`: local investigation notes retained across agent sessions. When investigating backup failures, drive faults, or recurring operational issues, read relevant notes first and update them with dated evidence, interventions, outcomes, and open questions. Use one descriptive Markdown file per issue; keep secrets out of notes.
 
 ## Naming
 

@@ -13,4 +13,5 @@ sys.path.insert(0, str(ROOT / "src"))
 from obu.cli import main  # noqa: E402
 
 
-raise SystemExit(main(["--config", str(ROOT / "config.toml"), *sys.argv[1:]], project_root=ROOT))
+if __name__ == "__main__":
+    raise SystemExit(main(["--config", str(ROOT / "config.toml"), *sys.argv[1:]], project_root=ROOT))

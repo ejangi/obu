@@ -24,6 +24,15 @@ class Source:
 
 
 @dataclass(frozen=True)
+class Monitoring:
+    kernel: bool = True
+    stall_seconds: int = 900
+    drive_health: bool = False
+    drive_failure_seconds: int = 60
+    probe_timeout_seconds: int = 10
+
+
+@dataclass(frozen=True)
 class Settings:
     remote: str
     host: str
@@ -31,6 +40,7 @@ class Settings:
     sources: dict[str, Source]
     verify: bool
     schedule: str
+    monitoring: Monitoring = Monitoring()
 
 
 def load_settings(filename: Path) -> Settings:
@@ -101,6 +111,20 @@ def load_settings(filename: Path) -> Settings:
     schedule = raw.get("schedule", "*-*-* 02:30:00")
     if not isinstance(schedule, str) or not schedule.strip() or "\n" in schedule or "\r" in schedule:
         raise ConfigError("schedule must be a non-empty systemd OnCalendar expression on one line")
+    monitoring = raw.get("monitoring", {})
+    if not isinstance(monitoring, dict):
+        raise ConfigError("monitoring must be a table")
+    kernel = monitoring.get("kernel", True)
+    health = monitoring.get("drive_health", False)
+    stall = monitoring.get("stall_seconds", 900)
+    if not isinstance(kernel, bool) or not isinstance(health, bool):
+        raise ConfigError("monitoring.kernel and drive_health must be booleans")
+    if type(stall) is not int or stall < 0:
+        raise ConfigError("monitoring.stall_seconds must be a non-negative integer")
+    failure = monitoring.get("drive_failure_seconds", 60)
+    probe_timeout = monitoring.get("probe_timeout_seconds", 10)
+    if any(type(value) is not int or value <= 0 for value in (failure, probe_timeout)):
+        raise ConfigError("monitoring drive_failure_seconds and probe_timeout_seconds must be positive integers")
     return Settings(
         remote=remote,
         host=host,
@@ -108,4 +132,5 @@ def load_settings(filename: Path) -> Settings:
         sources=sources,
         verify=verify,
         schedule=schedule.strip(),
+        monitoring=Monitoring(kernel, stall, health, failure, probe_timeout),
     )

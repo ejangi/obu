@@ -71,3 +71,14 @@ rules = [
 [filters.vm_images]
 vm_image_extensions = [".qcow", ".qcow2", ".qed", ".vmdk", ".vdi", ".vhd", ".vhdx", ".img", ".raw"]
 rules = []
+
+[monitoring]
+# Kernel journal events for each copy/check; requires journal read permission.
+kernel = true
+# After this much idle time, check source access; 0 disables checks.
+stall_seconds = 900
+# Fail the source only after persistent failed access/controller probes.
+drive_failure_seconds = 60
+probe_timeout_seconds = 10
+# Optional read-only smartctl snapshots; requires smartmontools and device access.
+drive_health = false

@@ -328,7 +328,7 @@ class BackupCliTests(unittest.TestCase):
             unavailable = f"primary: source is not an available directory: {primary}"
 
         self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertEqual(primary_phases, {})
+        self.assertEqual(primary_phases, {"copy": [2]})
         self.assertEqual(secondary_phases, {"copy": [0], "cryptcheck": [0]})
         self.assertIn("Backup could not start", notification_lines)
         self.assertIn(unavailable, notification_lines)
