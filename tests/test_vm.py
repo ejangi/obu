@@ -50,6 +50,11 @@ rules = []
                     self.assertFalse(any("offline" in argument for argument in command))
                 if operation == "sync":
                     self.assertNotIn("--delete-excluded", plan["command"])
+                    delete_before_result = cli("sync", "primary", "--delete-before", "--print-command")
+                    self.assertEqual(delete_before_result.returncode, 0, delete_before_result.stderr)
+                    delete_before_command = json.loads(delete_before_result.stdout)["command"]
+                    self.assertIn("--delete-before", delete_before_command)
+                    self.assertNotIn("--delete-excluded", delete_before_command)
             result = cli("backup", "primary")
             self.assertEqual(result.returncode, 0, result.stderr)
             records = [json.loads(p.read_text()) for p in (temporary / "state" / "runs").glob("*.json")]

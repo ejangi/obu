@@ -119,7 +119,7 @@ To make a remote current tree match a source and remove paths now excluded by it
 ./obu sync secondary --progress
 ```
 
-`sync` also runs `cryptcheck` after a successful transfer.
+Add `--delete-before` when reclaiming space on a near-full bucket so obsolete and excluded remote files are removed before transferring new files. `sync` also runs `cryptcheck` after a successful transfer.
 
 Restore a full current drive backup into an existing empty destination with:
 

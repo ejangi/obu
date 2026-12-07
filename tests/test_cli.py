@@ -161,8 +161,24 @@ class BackupCliTests(unittest.TestCase):
         command = plan["command"]
         self.assertEqual(command[:4], ["rclone", "sync", "/data/primary", "obu-crypt:hosts/test-host/primary/current"])
         self.assertIn("--delete-excluded", command)
+        self.assertNotIn("--delete-before", command)
         self.assertNotIn("--backup-dir", command)
         self.assertIn("- /Downloads/rebuildable/**", command)
+        self.assertEqual(plan["verification_command"][:2], ["rclone", "cryptcheck"])
+        self.assertIn("--one-way", plan["verification_command"])
+
+    def test_sync_delete_before_plan_deletes_before_transfer_without_changing_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = write_config(Path(directory))
+            result = self.run_cli(config, "sync", "primary", "--delete-before", "--print-command")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        command = plan["command"]
+        self.assertEqual(command[:4], ["rclone", "sync", "/data/primary", "obu-crypt:hosts/test-host/primary/current"])
+        self.assertIn("--delete-excluded", command)
+        self.assertIn("--delete-before", command)
+        self.assertNotIn("--delete-before", plan["verification_command"])
         self.assertEqual(plan["verification_command"][:2], ["rclone", "cryptcheck"])
         self.assertIn("--one-way", plan["verification_command"])
 
